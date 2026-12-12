@@ -136,9 +136,17 @@ try {
     return int(result["exitCode"])
 
 
+def _windows_version() -> Any:
+    """Return sys.getwindowsversion(), which only exists on Windows."""
+    getter = getattr(sys, "getwindowsversion", None)
+    if getter is None:
+        raise BackendError("Preparing Docker Desktop through WSL requires Windows.")
+    return getter()
+
+
 def prepare_windows_wsl(report: Callable[[str], None]) -> None:
     """Check compatibility, prepare WSL through UAC, and stop at a required reboot."""
-    version = sys.getwindowsversion()
+    version = _windows_version()
     if version.product_type != 1:
         raise BackendError(
             "Docker Desktop requires Windows 10/11, not Windows Server. "
