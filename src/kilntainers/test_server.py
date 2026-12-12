@@ -49,7 +49,7 @@ async def test_runtime_status_polling_does_not_restart_failed_install(monkeypatc
     status = next(tool for tool in server._tool_manager.list_tools() if tool.name == "runtime_status")
     for _ in range(56):
         result = await status.fn()
-        assert result.structuredContent["runtime_state"] == "failed"
+        assert result.structured_content["runtime_state"] == "failed"
     start.assert_not_called()
 
 
