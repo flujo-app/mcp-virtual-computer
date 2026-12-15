@@ -121,6 +121,18 @@ done
 
 x11vnc_pid=
 wsproxy_pid=
+control_daemon_pid=
+
+start_control_daemon() {
+  if [ -n "$control_daemon_pid" ] && kill -0 "$control_daemon_pid" 2>/dev/null; then
+    return
+  fi
+  if [ -n "$control_daemon_pid" ]; then
+    wait "$control_daemon_pid" 2>/dev/null || true
+  fi
+  python3 /usr/local/bin/desktop-control --daemon /run/user/1000/desktop-control.sock &
+  control_daemon_pid=$!
+}
 
 start_x11vnc() {
   if [ -n "$x11vnc_pid" ] && kill -0 "$x11vnc_pid" 2>/dev/null; then
@@ -155,6 +167,7 @@ start_wsproxy() {
 }
 
 start_x11vnc
+start_control_daemon
 start_wsproxy
 desktop_pid=
 
@@ -206,8 +219,8 @@ stop_xfce() {
 cleanup() {
   trap - TERM INT EXIT
   stop_xfce
-  kill "$wsproxy_pid" "$x11vnc_pid" "$xvfb_pid" "$pulse_pid" 2>/dev/null || true
-  wait "$wsproxy_pid" "$x11vnc_pid" "$xvfb_pid" "$pulse_pid" 2>/dev/null || true
+  kill "$wsproxy_pid" "$control_daemon_pid" "$x11vnc_pid" "$xvfb_pid" "$pulse_pid" 2>/dev/null || true
+  wait "$wsproxy_pid" "$control_daemon_pid" "$x11vnc_pid" "$xvfb_pid" "$pulse_pid" 2>/dev/null || true
 }
 trap cleanup TERM INT EXIT
 
@@ -218,6 +231,7 @@ while kill -0 "$xvfb_pid" 2>/dev/null; do
     start_audio
   fi
   start_x11vnc
+  start_control_daemon
   start_wsproxy
   desired=$(cat "$desktop_state_file" 2>/dev/null || printf '%s' "${DESKTOP_ENVIRONMENT:-true}")
   case "$desired" in

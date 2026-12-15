@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim
 
-LABEL mcp-virtual-computer.image-version="5"
+LABEL mcp-virtual-computer.image-version="6"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
@@ -25,6 +25,7 @@ RUN apt-get update \
         pulseaudio-utils \
         python3-dogtail \
         python3-gi \
+        python3-pil \
         sudo \
         thunar \
         wmctrl \
