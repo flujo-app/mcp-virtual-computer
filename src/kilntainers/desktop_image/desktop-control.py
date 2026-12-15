@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +25,14 @@ os.environ.setdefault("GTK_MODULES", "atk-bridge")
 
 TERMINAL_SESSION_DIR = Path("/tmp/mcp-visible-terminal-session")
 TERMINAL_SESSION_TITLE = "MCP Terminal"
+DEFAULT_DAEMON_SOCKET = Path(
+    os.environ.get("DESKTOP_CONTROL_SOCKET", "/run/user/1000/desktop-control.sock")
+)
+DAEMON_VERSION = 6
+MAX_BATCH_STEPS = 25
+ALLOWED_IMAGE_FORMATS = {"png", "webp", "jpeg"}
+_DISPATCH_LOCK = threading.Lock()
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_+ -]{1,80}$")
 
 
 def run(
@@ -327,7 +337,7 @@ def point_from_payload(payload: dict[str, Any]) -> tuple[int, int]:
     return int(payload["x"]), int(payload["y"])
 
 
-def screenshot() -> dict[str, Any]:
+def _grab_root_pixbuf() -> Any:
     import gi  # ty: ignore[unresolved-import]
 
     gi.require_version("Gdk", "3.0")
@@ -341,15 +351,248 @@ def screenshot() -> dict[str, Any]:
     )
     if pixbuf is None:
         raise RuntimeError("The X11 framebuffer could not be captured.")
-    success, data = pixbuf.save_to_bufferv("png", [], [])
+    return pixbuf
+
+
+def _pixbuf_to_pil(pixbuf: Any) -> Any:
+    from PIL import Image  # ty: ignore[unresolved-import]
+
+    width = int(pixbuf.get_width())
+    height = int(pixbuf.get_height())
+    rowstride = int(pixbuf.get_rowstride())
+    channels = int(pixbuf.get_n_channels())
+    pixels = bytes(pixbuf.get_pixels())
+    mode = "RGBA" if channels == 4 else "RGB"
+    image = Image.frombuffer(mode, (width, height), pixels, "raw", mode, rowstride, 1)
+    if mode == "RGBA":
+        image = image.convert("RGB")
+    return image
+
+
+def _frame_hash_from_pixbuf(pixbuf: Any, pil_image: Any | None = None) -> str:
+    """Fast perceptual/downsampled SHA-256 fingerprint for visual-stability & delta detection."""
+    if pil_image is not None:
+        thumb = pil_image.resize((64, 40))
+        return hashlib.sha256(thumb.tobytes()).hexdigest()[:24]
+    try:
+        from gi.repository import GdkPixbuf  # ty: ignore[unresolved-import]
+
+        scaled = pixbuf.scale_simple(64, 40, GdkPixbuf.InterpType.NEAREST)
+        if scaled is not None:
+            return hashlib.sha256(bytes(scaled.get_pixels())).hexdigest()[:24]
+    except Exception:
+        pass
+    raw = bytes(pixbuf.get_pixels())
+    return hashlib.sha256(raw[::64]).hexdigest()[:24]
+
+
+def _encode_pixbuf(
+    pixbuf: Any,
+    *,
+    fmt: str = "png",
+    quality: int = 75,
+    max_width: int | None = None,
+    max_height: int | None = None,
+    hash_only: bool = False,
+) -> dict[str, Any]:
+    fmt = fmt.lower().strip()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError("format must be png, webp, or jpeg.")
+    quality = max(20, min(100, int(quality)))
+    width = int(pixbuf.get_width())
+    height = int(pixbuf.get_height())
+
+    pil_image = None
+    try:
+        pil_image = _pixbuf_to_pil(pixbuf)
+    except Exception:
+        pil_image = None
+
+    frame_hash = _frame_hash_from_pixbuf(pixbuf, pil_image)
+    if hash_only:
+        return {
+            "width": width,
+            "height": height,
+            "frame_hash": frame_hash,
+        }
+
+    if pil_image is not None:
+        target = pil_image
+        if max_width or max_height:
+            mw = int(max_width or width)
+            mh = int(max_height or height)
+            if width > mw or height > mh:
+                target = pil_image.copy()
+                target.thumbnail((mw, mh))
+        buf = io.BytesIO()
+        if fmt == "webp":
+            target.save(buf, format="WEBP", quality=quality, method=1)
+            mime_type = "image/webp"
+        elif fmt == "jpeg":
+            target.save(buf, format="JPEG", quality=quality, optimize=False)
+            mime_type = "image/jpeg"
+        else:
+            target.save(buf, format="PNG", compress_level=3)
+            mime_type = "image/png"
+        encoded = buf.getvalue()
+        return {
+            "mime_type": mime_type,
+            "width": target.width,
+            "height": target.height,
+            "source_width": width,
+            "source_height": height,
+            "frame_hash": frame_hash,
+            "image_base64": base64.b64encode(encoded).decode("ascii"),
+        }
+
+    # Fallback when Pillow is unavailable: Gdk supports png and jpeg natively.
+    gdk_fmt = "jpeg" if fmt in {"jpeg", "webp"} else "png"
+    option_keys = ["quality"] if gdk_fmt == "jpeg" else []
+    option_vals = [str(quality)] if gdk_fmt == "jpeg" else []
+    success, data = pixbuf.save_to_bufferv(gdk_fmt, option_keys, option_vals)
     if not success:
         raise RuntimeError("The X11 framebuffer could not be encoded.")
     return {
-        "mime_type": "image/png",
-        "width": pixbuf.get_width(),
-        "height": pixbuf.get_height(),
+        "mime_type": f"image/{gdk_fmt}",
+        "width": width,
+        "height": height,
+        "source_width": width,
+        "source_height": height,
+        "frame_hash": frame_hash,
         "image_base64": base64.b64encode(bytes(data)).decode("ascii"),
     }
+
+
+def screenshot(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    opts = payload or {}
+    pixbuf = _grab_root_pixbuf()
+    return _encode_pixbuf(
+        pixbuf,
+        fmt=str(opts.get("format", "png")),
+        quality=int(opts.get("quality", 75)),
+        max_width=int(opts["max_width"]) if opts.get("max_width") else None,
+        max_height=int(opts["max_height"]) if opts.get("max_height") else None,
+        hash_only=bool(opts.get("hash_only", False)),
+    )
+
+
+def wait_for_settle(
+    before_hash: str | None = None,
+    *,
+    timeout_ms: int = 2500,
+    stable_ms: int = 150,
+    poll_ms: int = 50,
+    min_wait_ms: int = 40,
+    no_change_grace_ms: int = 280,
+    fmt: str = "webp",
+    quality: int = 75,
+    max_width: int | None = None,
+    max_height: int | None = None,
+    capture_fn: Any = None,
+) -> dict[str, Any]:
+    """Wait until the screen updates and stays visually stable, then return that frame."""
+    timeout_s = max(0.05, min(15.0, int(timeout_ms) / 1000.0))
+    stable_s = max(0.04, min(2.0, int(stable_ms) / 1000.0))
+    poll_s = max(0.02, min(0.25, int(poll_ms) / 1000.0))
+    min_wait_s = max(0.0, min(1.0, int(min_wait_ms) / 1000.0))
+    grace_s = max(stable_s, min(timeout_s, int(no_change_grace_ms) / 1000.0))
+
+    started = time.monotonic()
+    if min_wait_s > 0:
+        time.sleep(min_wait_s)
+
+    changed = False
+    last_hash: str | None = None
+    stable_since = time.monotonic()
+    last_pixbuf: Any = None
+    last_sample: dict[str, Any] | None = None
+
+    while True:
+        now = time.monotonic()
+        if capture_fn is not None:
+            sample = capture_fn()
+            current_hash = str(sample["frame_hash"])
+            last_sample = sample
+        else:
+            last_pixbuf = _grab_root_pixbuf()
+            current_hash = _frame_hash_from_pixbuf(last_pixbuf)
+
+        if before_hash is not None and current_hash != before_hash:
+            changed = True
+        if current_hash != last_hash:
+            last_hash = current_hash
+            stable_since = now
+
+        elapsed = now - started
+        stable_for = now - stable_since
+        if changed and stable_for >= stable_s:
+            settled = True
+            break
+        if not changed and elapsed >= grace_s and stable_for >= stable_s:
+            settled = True
+            break
+        if elapsed >= timeout_s:
+            settled = False
+            break
+        time.sleep(min(poll_s, max(0.005, timeout_s - elapsed)))
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if capture_fn is not None:
+        frame = dict(last_sample or {})
+    else:
+        pixbuf = last_pixbuf if last_pixbuf is not None else _grab_root_pixbuf()
+        frame = _encode_pixbuf(
+            pixbuf,
+            fmt=fmt,
+            quality=quality,
+            max_width=max_width,
+            max_height=max_height,
+        )
+    frame.update({"settled": settled, "changed": changed, "elapsed_ms": elapsed_ms})
+    return frame
+
+
+def key_action(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_keys = payload.get("keys")
+    if isinstance(raw_keys, list):
+        tokens = [str(item).strip() for item in raw_keys if str(item).strip()]
+    else:
+        tokens = [tok for tok in str(raw_keys or "").strip().split() if tok]
+    if not tokens:
+        raise ValueError("key action requires non-empty keys.")
+    for token in tokens:
+        if not _SAFE_KEY_RE.match(token):
+            raise ValueError(f"Unsupported key token '{token}'.")
+    key(*tokens)
+    return {"ok": True, "keys": tokens}
+
+
+def batch_action(payload: dict[str, Any]) -> dict[str, Any]:
+    steps = payload.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("batch action requires a non-empty steps list.")
+    if len(steps) > MAX_BATCH_STEPS:
+        raise ValueError(f"batch action allows at most {MAX_BATCH_STEPS} steps.")
+    default_delay_ms = max(0, min(1000, int(payload.get("step_delay_ms", 25))))
+    results: list[dict[str, Any]] = []
+    for index, raw_step in enumerate(steps):
+        if not isinstance(raw_step, dict):
+            raise ValueError(f"Batch step {index} must be an object.")
+        step_action = str(raw_step.get("action", ""))
+        if step_action in {"batch", "terminal_execute"}:
+            raise ValueError(f"Action '{step_action}' is not allowed inside batch.")
+        if step_action == "sleep":
+            ms = max(0, min(5000, int(raw_step.get("ms", 100))))
+            time.sleep(ms / 1000.0)
+            results.append({"ok": True, "action": "sleep", "ms": ms})
+        else:
+            step_result = _dispatch_single(raw_step)
+            results.append({"action": step_action, **step_result})
+        if index < len(steps) - 1 and default_delay_ms > 0:
+            time.sleep(default_delay_ms / 1000.0)
+    return {"ok": True, "count": len(results), "results": results}
 
 
 def click(payload: dict[str, Any]) -> dict[str, Any]:
@@ -719,18 +962,49 @@ def terminal_execute(payload: dict[str, Any]) -> dict[str, Any]:
             flock(lock_file.fileno(), lock_unlock)
 
 
-def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+def _dispatch_single(payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action", ""))
+    if action == "ping":
+        return {
+            "ok": True,
+            "version": DAEMON_VERSION,
+            "capabilities": [
+                "batch",
+                "key",
+                "settle",
+                "webp",
+                "jpeg",
+                "snapshot",
+                "stream",
+            ],
+        }
     if action == "screenshot":
-        return screenshot()
+        return screenshot(payload)
+    if action == "wait_for_settle":
+        return wait_for_settle(
+            before_hash=str(payload["before_hash"]) if payload.get("before_hash") else None,
+            timeout_ms=int(payload.get("timeout_ms", 2500)),
+            stable_ms=int(payload.get("stable_ms", 150)),
+            poll_ms=int(payload.get("poll_ms", 50)),
+            min_wait_ms=int(payload.get("min_wait_ms", 40)),
+            no_change_grace_ms=int(payload.get("no_change_grace_ms", 280)),
+            fmt=str(payload.get("format", "webp")),
+            quality=int(payload.get("quality", 75)),
+            max_width=int(payload["max_width"]) if payload.get("max_width") else None,
+            max_height=int(payload["max_height"]) if payload.get("max_height") else None,
+        )
     if action == "snapshot":
-        return accessibility_snapshot()
+        return accessibility_snapshot(int(payload.get("max_nodes", 600)))
     if action == "click":
         return click(payload)
     if action == "type":
         return type_action(payload)
+    if action == "key":
+        return key_action(payload)
     if action == "scroll":
         return scroll(payload)
+    if action == "batch":
+        return batch_action(payload)
     if action == "list_windows":
         return {"windows": list_windows()}
     if action in {
@@ -747,8 +1021,109 @@ def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"Unknown desktop action '{action}'.")
 
 
+def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+    settle_spec = payload.get("settle")
+    action = str(payload.get("action", ""))
+    before_hash: str | None = None
+    if settle_spec and action not in {"screenshot", "wait_for_settle", "ping", "snapshot", "list_windows"}:
+        try:
+            before_hash = str(screenshot({"hash_only": True})["frame_hash"])
+        except Exception:
+            before_hash = None
+    result = _dispatch_single(payload)
+    if settle_spec and action not in {"screenshot", "wait_for_settle", "ping"}:
+        opts = settle_spec if isinstance(settle_spec, dict) else {}
+        frame = wait_for_settle(
+            before_hash=before_hash,
+            timeout_ms=int(opts.get("timeout_ms", 2500)),
+            stable_ms=int(opts.get("stable_ms", 150)),
+            poll_ms=int(opts.get("poll_ms", 50)),
+            min_wait_ms=int(opts.get("min_wait_ms", 40)),
+            no_change_grace_ms=int(opts.get("no_change_grace_ms", 280)),
+            fmt=str(opts.get("format", "webp")),
+            quality=int(opts.get("quality", 75)),
+            max_width=int(opts["max_width"]) if opts.get("max_width") else None,
+            max_height=int(opts["max_height"]) if opts.get("max_height") else None,
+        )
+        result = {**result, "screen": frame}
+    return result
+
+
+def _handle_daemon_client(conn: socket.socket) -> None:
+    try:
+        with conn:
+            file_in = conn.makefile("r", encoding="utf-8", errors="replace")
+            file_out = conn.makefile("w", encoding="utf-8")
+            for raw_line in file_in:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                req_id: Any = None
+                try:
+                    request = json.loads(line)
+                    if not isinstance(request, dict):
+                        raise ValueError("Desktop action payload must be an object.")
+                    req_id = request.get("id")
+                    with _DISPATCH_LOCK:
+                        response = dispatch(request)
+                    if req_id is not None:
+                        response = {"id": req_id, **response}
+                except Exception as error:
+                    response = {"error": str(error)}
+                    if req_id is not None:
+                        response["id"] = req_id
+                file_out.write(json.dumps(response, ensure_ascii=False) + "\n")
+                file_out.flush()
+    except OSError:
+        pass
+
+
+def run_daemon(socket_path: Path) -> int:
+    """Resident Unix-socket JSON-RPC daemon so actions run in milliseconds without Python cold boot."""
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    if socket_path.exists():
+        try:
+            socket_path.unlink()
+        except OSError:
+            pass
+    # Warm up Gdk / PIL imports once at boot.
+    try:
+        import gi  # ty: ignore[unresolved-import]
+
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk  # noqa: F401  # ty: ignore[unresolved-import]
+    except Exception:
+        pass
+    try:
+        from PIL import Image  # noqa: F401  # ty: ignore[unresolved-import]
+    except Exception:
+        pass
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(socket_path))
+    os.chmod(socket_path, 0o600)
+    server.listen(32)
+    try:
+        while True:
+            conn, _ = server.accept()
+            thread = threading.Thread(
+                target=_handle_daemon_client, args=(conn,), daemon=True
+            )
+            thread.start()
+    finally:
+        server.close()
+        try:
+            socket_path.unlink()
+        except OSError:
+            pass
+
+
 def main() -> int:
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--daemon":
+            return run_daemon(Path(sys.argv[2]))
+        if len(sys.argv) == 2 and sys.argv[1] == "--daemon":
+            return run_daemon(DEFAULT_DAEMON_SOCKET)
         if len(sys.argv) == 3 and sys.argv[1] == "--terminal-runner":
             return terminal_runner(Path(sys.argv[2]))
         if len(sys.argv) == 3 and sys.argv[1] == "--terminal-session":
